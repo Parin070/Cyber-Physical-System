@@ -6,8 +6,8 @@ All simulation parameters are defined here as constants with clear comments.
 Update this file to change simulation behavior; no other files need modification
 unless the underlying model structure changes.
 
-NOTE on Python type hints: list[float] syntax requires Python 3.9+. This project
-targets Python 3.9+, as stated in requirements.txt.
+NOTE on Python version: the code uses `X | None` type hints, which need
+Python 3.10 or newer.
 """
 
 # ---------------------------------------------------------------------------
@@ -115,15 +115,15 @@ P_LOSS_B: float = 0.9   # Bad state: 90% loss per step
 # (p_GB = 1 - p_GG) given:
 #   - P_LOSS_G, P_LOSS_B (above, fixed)
 #   - The stationary distribution of the 2-state Markov chain:
-#       π_G = p_BB / (p_GB + p_BB)
-#       π_B = p_GB / (p_GB + p_BB)
+#       π_G = (1 - p_BB) / (1 - p_BB + p_GB)
+#       π_B = p_GB / (1 - p_BB + p_GB)
 #   - Average loss = π_G * P_LOSS_G + π_B * P_LOSS_B
 #
-# Rearranging for target average loss p_target:
-#   p_target = π_G * P_LOSS_G + π_B * P_LOSS_B
-#   => π_B = (p_target - π_G * P_LOSS_G) / P_LOSS_B
-#   But π_B = p_GB / (p_GB + p_BB), so:
-#   p_GB = p_BB * (p_target - π_G * P_LOSS_G) / (P_LOSS_B - (p_target - π_G * P_LOSS_G))
+# Solving for p_GB given a target average loss p_target:
+#   π_B  = (p_target - P_LOSS_G) / (P_LOSS_B - P_LOSS_G)
+#   p_GB = π_B * (1 - p_BB) / (1 - π_B)
+# Example: p_target = 0.5, P_LOSS_G = 0, P_LOSS_B = 0.9, p_BB = 0.8
+#   π_B = 0.556, p_GB = 0.25
 #
 # In practice, channel.py provides a function set_target_average_loss(p_target)
 # that computes the required p_GB (Good->Bad transition prob) given p_target,
@@ -163,18 +163,34 @@ INITIAL_CHANNEL_STATE: int = 0  # start in Good state
 # ---------------------------------------------------------------------------
 # Controller: PID with zero-order hold
 # ---------------------------------------------------------------------------
-# PID gains tuned so 0% loss settles within 2% in under 2 s with small overshoot.
-PID_KP: float = 8.0      # proportional gain
-PID_KI: float = 10.0     # integral gain (eliminates steady-state error)
-PID_KD: float = 0.8      # derivative gain (damping)
+# Two tunings are kept so results can be compared:
+#   "tuned"      : main tuning. Picked from a grid search (Kp 2-8, Ki 5-30,
+#                  Kd 0-0.8) as the lowest IAE at 0% loss with overshoot <= 2%
+#                  and IAE with a 1-step delay <= 1.5x the no-delay IAE.
+#                  Packet-loss results were NOT used to pick it.
+#   "aggressive" : original draft-1 gains. Fast, but large Kd makes it very
+#                  sensitive to stale or delayed feedback.
+PID_TUNINGS: dict[str, tuple[float, float, float]] = {
+    "tuned": (6.0, 20.0, 0.2),
+    "aggressive": (8.0, 10.0, 0.8),
+}
+DEFAULT_TUNING: str = "tuned"
+
+# Active gains (main.py overrides these with --tuning)
+PID_KP: float = PID_TUNINGS[DEFAULT_TUNING][0]  # proportional gain
+PID_KI: float = PID_TUNINGS[DEFAULT_TUNING][1]  # integral gain (eliminates steady-state error)
+PID_KD: float = PID_TUNINGS[DEFAULT_TUNING][2]  # derivative gain (damping)
 
 # Control signal saturation limits (in volts, matching plant input).
 U_MAX: float = 25.0      # max voltage output from PID (volts)
 U_MIN: float = -25.0     # min voltage output from PID (volts)
 
-# Integral wind-up limitation.
-I_MAX: float = 100.0     # max integral term magnitude
-I_MIN: float = -100.0    # min integral term magnitude
+# Integral wind-up limitation, in VOLTS of integral contribution (Ki * integral).
+# Set equal to the actuator limits so the integral term alone can never ask
+# for more than the motor can receive. (Draft 1 clamped the raw integral at
+# +/-100, i.e. up to 1000 V of contribution, so anti-windup never acted.)
+I_MAX: float = U_MAX     # max integral contribution [V]
+I_MIN: float = U_MIN     # min integral contribution [V]
 
 # ---------------------------------------------------------------------------
 # Estimator: Kalman filter and noise settings
@@ -196,6 +212,12 @@ NOISY_SENSOR_NOISE_STD: float = 0.31623   # sqrt(0.1) ≈ 0.316 rad/s
 NOISY_KF_Q: float = NOISY_PROCESS_NOISE_STD**2  # 1e-3
 NOISY_KF_R: float = NOISY_SENSOR_NOISE_STD**2   # 0.1
 
+# Delay compensation in the Kalman filter. If True, a delayed packet is applied
+# at the step it was measured and the prediction is replayed to the current
+# step (estimator.update_delayed). If False, it is treated as a current
+# measurement. Has no effect when FIXED_DELAY_STEPS = 0 and jitter = 0.
+KF_DELAY_COMPENSATION: bool = True
+
 # Kalman filter initial error covariance (P0)
 KF_P0: float = 1.0       # initial error covariance diagonal scale
 
@@ -209,8 +231,9 @@ LOSS_VALUES: list[float] = [0.0, 0.05, 0.10, 0.15, 0.20,
                              0.25, 0.30, 0.35, 0.40, 0.45, 0.50]
 
 # Number of random seeds per loss setting (independent simulation runs).
-# 20 seeds gives reasonable statistics for mean/std reporting.
-N_SEEDS: int = 20
+# 50 seeds: with 20 the baseline mean jumped around between loss levels
+# because a few seeds go badly wrong.
+N_SEEDS: int = 50
 
 # Base random seed for reproducibility.
 # Each experiment uses: seed = BASE_SEED + loss_index * 1000 + seed_index

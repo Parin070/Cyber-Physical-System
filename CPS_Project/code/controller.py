@@ -21,7 +21,7 @@ where:
     e[k] = setpoint - y[k]  (error = reference - measurement)
     u[k] = control voltage output
 
-Anti-windup: integral term is clamped to [I_MIN, I_MAX].
+Anti-windup: the integral contribution Ki*integral is clamped to [I_MIN, I_MAX] volts.
 Saturation: control output is clamped to [U_MIN, U_MAX].
 
 Zero-order hold behaviour:
@@ -48,7 +48,7 @@ class PIDController:
     The controller operates in discrete time, one computation per sample step
     (Ts seconds). Each call to update(error) returns the control voltage u.
 
-    The positional (incremental) PID form is used:
+    The positional PID form is used (full output computed each step):
         u[k] = Kp * e[k] + Ki * Σᵢ₌₀ᵏ e[i] * Ts + Kd * (e[k] - e[k-1]) / Ts
 
     With anti-windup clamping on the integral term.
@@ -145,7 +145,7 @@ class PIDController:
                 integral still accumulates (clamped by anti-windup)
                 last_measurement is NOT updated (keeps stale value)
 
-        Anti-windup: the integral term is clamped to [I_MIN, I_MAX] after
+        Anti-windup: Ki*integral is clamped to [I_MIN, I_MAX] volts after
         each update, preventing excessive accumulation.
 
         Args:
@@ -182,7 +182,10 @@ class PIDController:
         self.integral += error * Ts
 
         # Anti-windup: clamp integral to [I_MIN, I_MAX] from config
-        self.integral = max(I_MIN, min(I_MAX, self.integral))
+        # I_MIN/I_MAX are limits on the integral CONTRIBUTION in volts
+        # (Ki * integral), so convert them to limits on the integral itself.
+        if self.Ki > 0:
+            self.integral = max(I_MIN / self.Ki, min(I_MAX / self.Ki, self.integral))
 
         # --- Derivative term ---
         # If prev_error is None (first step), derivative = 0

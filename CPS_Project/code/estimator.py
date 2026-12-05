@@ -135,11 +135,11 @@ class KalmanFilter:
             Q: process noise variance (scalar). Defaults to config.KF_Q (1e-4).
                Drives how fast the filter's predicted state diverges from reality;
                larger Q → filter trusts measurements more.
-            R: measurement noise variance (scalar). Defaults to config.KF_R (0.01).
+            R: measurement noise variance (scalar). Defaults to config.KF_R (1e-4 in the default run).
                Larger R → filter trusts plant model more (smoother estimates).
             P0: initial error covariance (scalar, 2x2 diagonal). Defaults to
-                config.KF_P0 (1.0). Larger P0 → filter starts by trusting model
-                more quickly (faster adaptation).
+                config.KF_P0 (1.0). Larger P0 → filter is less sure of its
+                initial state, so it trusts the first measurements more.
         """
         # Plant matrices — set externally or via setter
         self.Ad = Ad if Ad is not None else None
@@ -203,6 +203,12 @@ class KalmanFilter:
 
         self._initialized = True
 
+        # Buffers used by update_delayed(): for every step k we keep the input
+        # used in predict() and the prior (x, P) right after that predict().
+        # Index k = number of predict() calls so far minus one.
+        self._u_buf: list[float] = []
+        self._prior_buf: list[tuple[np.ndarray, np.ndarray]] = []
+
     def predict(self, u: float) -> Tuple[np.ndarray, np.ndarray]:
         """
         Run the prediction step of the Kalman filter.
@@ -250,6 +256,11 @@ class KalmanFilter:
         self.history_x.append(x_pred.copy())
         self.history_P.append(P_pred.copy())
         self.history_updated.append(False)
+
+        # Remember input and prior for this step (needed to replay after a
+        # delayed measurement arrives).
+        self._u_buf.append(float(u))
+        self._prior_buf.append((x_pred.copy(), P_pred.copy()))
 
         return x_pred, P_pred
 
@@ -328,6 +339,58 @@ class KalmanFilter:
         self.history_inov.append(float(innovation))
 
         return x_new, P_new
+
+    def update_delayed(self, y_meas: float, gen_step: int) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Measurement update for a packet that was sampled at an earlier step.
+
+        With network delay, a packet that arrives now at step k carries the
+        speed measured at step gen_step <= k. Applying it as if it were a
+        step-k measurement would be wrong. Instead we:
+            1. go back to the stored prior (x, P) of step gen_step,
+            2. run the normal update with y_meas there,
+            3. re-run predict() from gen_step+1 up to k with the stored inputs.
+
+        The channel only delivers packets newer than any packet already used,
+        so there are never older measurements to re-apply during the replay.
+
+        If gen_step equals the current step this is identical to update().
+
+        Args:
+            y_meas: measured speed carried by the packet (rad/s).
+            gen_step: step index at which the measurement was taken.
+
+        Returns:
+            (x, P) estimate for the current step.
+        """
+        k = len(self._u_buf) - 1  # current step index
+        if gen_step == k:
+            return self.update(y_meas)
+        if gen_step < 0 or gen_step > k:
+            raise ValueError(f"gen_step {gen_step} outside [0, {k}]")
+
+        # 1. Roll back to the prior of step gen_step
+        x_old, P_old = self._prior_buf[gen_step]
+        self.x, self.P = x_old.copy(), P_old.copy()
+
+        # 2. Normal measurement update at that step (history lists are
+        #    left alone here; only the replayed estimate matters)
+        hist_lens = (len(self.history_x), len(self.history_P), len(self.history_updated))
+        self.update(y_meas)
+
+        # 3. Replay prediction forward to the current step, refreshing the
+        #    stored priors so later delayed packets start from the best estimate
+        for j in range(gen_step + 1, k + 1):
+            self.x = self.Ad @ self.x + self.Bd * self._u_buf[j]
+            self.P = self.Ad @ self.P @ self.Ad.T + float(self.Q) * np.eye(2)
+            self._prior_buf[j] = (self.x.copy(), self.P.copy())
+
+        # Record the final estimate for this step in the history
+        if self.history_x and len(self.history_x) == hist_lens[0]:
+            self.history_x[-1] = self.x.copy()
+            self.history_P[-1] = self.P.copy()
+            self.history_updated[-1] = True
+        return self.x, self.P
 
     # -------------------------------------------------------------------------
     # Helper methods for Kalman maths

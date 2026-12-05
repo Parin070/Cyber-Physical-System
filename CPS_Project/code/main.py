@@ -55,6 +55,9 @@ from config import (
     PID_KP,
     PID_KI,
     PID_KD,
+    PID_TUNINGS,
+    KF_DELAY_COMPENSATION,
+    DEFAULT_TUNING,
     PROCESS_NOISE_STD,
     SENSOR_NOISE_STD,
     KF_Q,
@@ -282,7 +285,13 @@ def run_one_experiment(
         #    update only when a valid packet arrives for the Kalman-controlled plant.
         kf.predict(u_prev_kalman)
         if arrived and y_meas_kalman is not None:
-            kf.update(y_meas_kalman)
+            if KF_DELAY_COMPENSATION:
+                # Apply the measurement at the step it was taken, then replay
+                # predictions up to now (matters only when delay/jitter > 0)
+                kf.update_delayed(y_meas_kalman, gen_step)
+            else:
+                # Naive: treat a possibly delayed measurement as current
+                kf.update(y_meas_kalman)
 
         # 3. Controllers compute saturated control inputs
         u_baseline = pid_baseline.update(y_meas_baseline, ts)
@@ -487,18 +496,29 @@ def plot_metrics_vs_loss(
     output_dir: str,
 ) -> None:
     """
-    Plot metric vs average loss % curves with mean ± std error bars across seeds.
+    Plot each metric against packet loss as the median across seeds with a
+    shaded 25-75 percentile band, plus the fraction of seeds that settled.
+
+    Median and percentiles are used instead of mean +/- std because the
+    baseline results are very skewed (a few seeds go badly wrong), and
+    mean - std can fall below zero even though every metric is >= 0.
+    Settling time is computed only over seeds that settled, so the last
+    panel shows how many seeds that is.
+
+    The x-axis labels show the target loss and, below it, the mean
+    realized loss across seeds.
 
     Args:
-        sweep_results: dict mapping loss_rate -> {"mean_metrics", "std_metrics"}.
+        sweep_results: dict mapping loss_rate -> {"mean_metrics",
+            "std_metrics", "quantile_metrics"}.
         loss_values: list of fractional loss rates swept.
         output_dir: directory where metrics_vs_loss.png is saved.
     """
     metrics_spec = [
         ("iae", "IAE (rad)"),
-        ("settling_time", "Settling Time (s)"),
         ("overshoot", "Overshoot (%)"),
         ("sse", "Steady-State Error (rad/s)"),
+        ("settling_time", "Settling Time (s)\n(settled runs only)"),
     ]
 
     loss_values_to_plot = [l for l in loss_values if l in sweep_results]
@@ -506,49 +526,53 @@ def plot_metrics_vs_loss(
         print("No sweep data to plot.")
         return
 
-    x_idx = np.arange(len(loss_values_to_plot))
-    x_labels = [f"{l * 100:.0f}%" for l in loss_values_to_plot]
+    x_pct = np.array([l * 100 for l in loss_values_to_plot], dtype=float)
+    x_labels = [
+        f"{l * 100:.0f}%\n({sweep_results[l]['mean_metrics'].get('actual_loss_mean', np.nan) * 100:.1f}%)"
+        for l in loss_values_to_plot
+    ]
+    methods = [
+        ("baseline", "Baseline PID (ZOH)", COLOR_BASELINE),
+        ("kalman", "Kalman PID", COLOR_KALMAN),
+    ]
 
-    fig, axes = plt.subplots(len(metrics_spec), 1, figsize=(10, 3.6 * len(metrics_spec)), sharex=True)
+    n_panels = len(metrics_spec) + 1
+    fig, axes = plt.subplots(n_panels, 1, figsize=(10, 3.2 * n_panels), sharex=True)
 
     for ax, (mname, ylabel) in zip(axes, metrics_spec):
-        for method, label, color in [
-            ("baseline", "Baseline PID (ZOH)", COLOR_BASELINE),
-            ("kalman", "Kalman PID", COLOR_KALMAN),
-        ]:
+        for method, label, color in methods:
             key = f"{mname}_{method}"
-            means = []
-            stds = []
-            for loss in loss_values_to_plot:
-                m_val = sweep_results[loss]["mean_metrics"].get(key, np.nan)
-                s_val = sweep_results[loss]["std_metrics"].get(key, np.nan)
-                means.append(np.nan if m_val is None else float(m_val))
-                stds.append(0.0 if (s_val is None or np.isnan(s_val)) else float(s_val))
-
-            means_arr = np.array(means, dtype=float)
-            stds_arr = np.array(stds, dtype=float)
-            valid = ~np.isnan(means_arr)
-
+            q = np.array(
+                [sweep_results[l]["quantile_metrics"].get(key, (np.nan,) * 3)
+                 for l in loss_values_to_plot],
+                dtype=float,
+            )  # shape (n_loss, 3): p25, median, p75
+            valid = ~np.isnan(q[:, 1])
             if np.any(valid):
-                ax.errorbar(
-                    x_idx[valid],
-                    means_arr[valid],
-                    yerr=stds_arr[valid],
-                    fmt="o-",
-                    color=color,
-                    label=label,
-                    linewidth=1.8,
-                    capsize=3,
-                )
-
+                ax.plot(x_pct[valid], q[valid, 1], "o-", color=color,
+                        label=f"{label} (median)", linewidth=1.8)
+                ax.fill_between(x_pct[valid], q[valid, 0], q[valid, 2],
+                                color=color, alpha=0.2, label=f"{label} (25-75%)")
         ax.set_ylabel(ylabel)
-        ax.set_title(f"{ylabel} vs Average Packet Loss (mean ± std across {N_SEEDS} seeds)")
-        ax.legend(loc="upper left")
+        ax.set_ylim(bottom=0)
         ax.grid(True, alpha=0.3)
+        ax.legend(loc="upper left", fontsize=8)
 
-    axes[-1].set_xticks(x_idx)
-    axes[-1].set_xticklabels(x_labels)
-    axes[-1].set_xlabel("Target Average Packet Loss (%)")
+    # Last panel: fraction of seeds that settled within the simulation time
+    ax = axes[-1]
+    for method, label, color in methods:
+        frac = [sweep_results[l]["mean_metrics"].get(f"settled_fraction_{method}", np.nan)
+                for l in loss_values_to_plot]
+        ax.plot(x_pct, np.array(frac) * 100, "s-", color=color, label=label, linewidth=1.8)
+    ax.set_ylabel("Runs settled (%)")
+    ax.set_ylim(0, 105)
+    ax.grid(True, alpha=0.3)
+    ax.legend(loc="lower left", fontsize=8)
+
+    axes[0].set_title(f"Metrics vs packet loss (median and 25-75% band over {N_SEEDS} seeds)")
+    axes[-1].set_xticks(x_pct)
+    axes[-1].set_xticklabels(x_labels, fontsize=8)
+    axes[-1].set_xlabel("Target average packet loss\n(mean realized loss in brackets)")
     plt.tight_layout()
 
     out_path = os.path.join(output_dir, "metrics_vs_loss.png")
@@ -632,6 +656,23 @@ def _aggregate_field(run_metrics: list[dict], field_name: str) -> tuple[float, f
     return float(np.mean(arr)), float(np.std(arr)), len(vals)
 
 
+def _quantiles_field(run_metrics: list[dict], field_name: str) -> tuple[float, float, float]:
+    """
+    Compute (25th percentile, median, 75th percentile) of a metric across seeds,
+    ignoring None/NaN values (e.g. runs that never settled).
+    Returns (nan, nan, nan) if there are no valid values.
+    """
+    vals = [
+        float(m[field_name])
+        for m in run_metrics
+        if m.get(field_name) is not None and not np.isnan(float(m[field_name]))
+    ]
+    if not vals:
+        return float("nan"), float("nan"), float("nan")
+    p25, p50, p75 = np.percentile(np.array(vals, dtype=float), [25, 50, 75])
+    return float(p25), float(p50), float(p75)
+
+
 def _format_settle_cell(mean_val: float, settled_frac: float, n_seeds: int) -> str:
     """Format settling time cell as 'X.XXs (k/n)' or 'not settled (0/n)'."""
     settled_count = int(round(settled_frac * n_seeds))
@@ -675,6 +716,7 @@ def run_sweep(
 
     mean_metrics: dict[float, dict] = {}
     std_metrics: dict[float, dict] = {}
+    quantile_metrics: dict[float, dict] = {}  # field -> (p25, median, p75)
     per_seed_metrics: dict[tuple[float, int], dict] = {}
     step_response_results: dict[float, dict] = {}
 
@@ -712,6 +754,7 @@ def run_sweep(
 
         mean_m: dict[str, float] = {}
         std_m: dict[str, float] = {}
+        q_m: dict[str, tuple[float, float, float]] = {}
         for field in [
             "iae_baseline",
             "iae_kalman",
@@ -725,6 +768,7 @@ def run_sweep(
             m_val, s_val, count = _aggregate_field(run_metrics, field)
             mean_m[field] = m_val
             std_m[field] = s_val
+            q_m[field] = _quantiles_field(run_metrics, field)
             if field.startswith("settling_time_"):
                 suffix = field.replace("settling_time_", "")
                 mean_m[f"settled_fraction_{suffix}"] = count / len(run_metrics)
@@ -736,13 +780,23 @@ def run_sweep(
             sum(1 for m in run_metrics if m.get("is_divergent_kalman", False)) / len(run_metrics)
         )
 
+        # Realized loss differs from the target for each seed, so record it
+        actual = np.array([m["actual_loss_rate"] for m in run_metrics], dtype=float)
+        mean_m["actual_loss_mean"] = float(np.mean(actual))
+        std_m["actual_loss_mean"] = float(np.std(actual))
+
         mean_metrics[loss_rate] = mean_m
         std_metrics[loss_rate] = std_m
+        quantile_metrics[loss_rate] = q_m
 
     if generate_plots:
         plot_step_responses(step_response_results, loss_values, output_dir)
         plot_data = {
-            l: {"mean_metrics": mean_metrics[l], "std_metrics": std_metrics[l]}
+            l: {
+                "mean_metrics": mean_metrics[l],
+                "std_metrics": std_metrics[l],
+                "quantile_metrics": quantile_metrics[l],
+            }
             for l in loss_values
         }
         plot_metrics_vs_loss(plot_data, loss_values, output_dir)
@@ -810,20 +864,22 @@ def run_sweep(
     return {
         "mean_metrics": mean_metrics,
         "std_metrics": std_metrics,
+        "quantile_metrics": quantile_metrics,
         "per_seed_metrics": per_seed_metrics,
     }
 
 
 def print_sweep_summary(summary: dict, n_seeds: int = N_SEEDS) -> None:
     """Print formatted mean +/- std sweep summary table for Baseline vs Kalman."""
-    print("\n" + "=" * 108)
+    print("\n" + "=" * 130)
     print("SWEEP RESULTS SUMMARY (Baseline / Kalman, mean +/- std across seeds)")
-    print("=" * 108)
+    print("Real loss = mean realized loss across seeds; Med IAE = median IAE across seeds")
+    print("=" * 130)
     print(
-        f"{'Loss %':>6} | {'IAE (Base / KF)':>21} | {'Overshoot % (Base / KF)':>23} | "
+        f"{'Loss %':>6} | {'Real':>5} | {'Med IAE':>11} | {'IAE (Base / KF)':>21} | {'Overshoot % (Base / KF)':>23} | "
         f"{'SSE (Base / KF)':>19} | {'Settle (Base / KF)':>27} | {'Div Frac':>11}"
     )
-    print("-" * 108)
+    print("-" * 130)
 
     for loss_rate in sorted(summary["mean_metrics"].keys()):
         m = summary["mean_metrics"][loss_rate]
@@ -835,6 +891,11 @@ def print_sweep_summary(summary: dict, n_seeds: int = N_SEEDS) -> None:
             f"{m['overshoot_kalman']:.1f}+/-{s['overshoot_kalman']:.1f}"
         )
         sse_str = f"{m['sse_baseline']:.3f} / {m['sse_kalman']:.3f}"
+        real_str = f"{m.get('actual_loss_mean', float('nan')) * 100:.1f}%"
+        q = summary.get("quantile_metrics", {}).get(loss_rate, {})
+        med_b = q.get("iae_baseline", (np.nan,) * 3)[1]
+        med_k = q.get("iae_kalman", (np.nan,) * 3)[1]
+        med_str = f"{med_b:.2f} / {med_k:.2f}"
 
         sb_str = _format_settle_cell(
             m["settling_time_baseline"], m["settled_fraction_baseline"], n_seeds
@@ -847,7 +908,7 @@ def print_sweep_summary(summary: dict, n_seeds: int = N_SEEDS) -> None:
         div_str = f"{m['divergence_fraction_baseline']:.2f} / {m['divergence_fraction_kalman']:.2f}"
 
         print(
-            f"{loss_rate * 100:>5.1f}% | {iae_str:>21} | {os_str:>23} | "
+            f"{loss_rate * 100:>5.1f}% | {real_str:>5} | {med_str:>11} | {iae_str:>21} | {os_str:>23} | "
             f"{sse_str:>19} | {settle_str:>27} | {div_str:>11}"
         )
 
@@ -1124,6 +1185,30 @@ def main() -> None:
         help="Use the high-noise (noisy sensor) experiment parameters from config.py.",
     )
     parser.add_argument(
+        "--tuning",
+        choices=sorted(PID_TUNINGS.keys()),
+        default=DEFAULT_TUNING,
+        help=f"PID gain set from config.PID_TUNINGS (default: {DEFAULT_TUNING}).",
+    )
+    parser.add_argument(
+        "--delay",
+        type=int,
+        default=None,
+        help="Fixed sensor-to-controller delay in whole steps (overrides config.FIXED_DELAY_STEPS).",
+    )
+    parser.add_argument(
+        "--jitter",
+        type=float,
+        default=None,
+        help="Jitter std dev in steps (overrides config.JITTER_SIGMA_STEPS).",
+    )
+    parser.add_argument(
+        "--no-delay-comp",
+        action="store_true",
+        default=False,
+        help="Turn off Kalman delay compensation (treat delayed packets as current).",
+    )
+    parser.add_argument(
         "--sanity-test",
         action="store_true",
         default=False,
@@ -1132,12 +1217,28 @@ def main() -> None:
 
     args = parser.parse_args()
 
+    # Apply the chosen PID gains. run_one_experiment() reads these module-level names.
+    global PID_KP, PID_KI, PID_KD
+    PID_KP, PID_KI, PID_KD = PID_TUNINGS[args.tuning]
+
+    # Apply optional channel delay/jitter and Kalman delay-compensation overrides
+    global FIXED_DELAY_STEPS, JITTER_SIGMA_STEPS, KF_DELAY_COMPENSATION
+    if args.delay is not None:
+        FIXED_DELAY_STEPS = max(0, int(args.delay))
+    if args.jitter is not None:
+        JITTER_SIGMA_STEPS = max(0.0, float(args.jitter))
+    if args.no_delay_comp:
+        KF_DELAY_COMPENSATION = False
+
     process_std, sensor_std, kf_q, kf_r = get_noise_config(noisy=args.noisy)
 
     print("=" * 60)
     print("CPS Performance Simulation")
     print("=" * 60)
     print(f"Output directory: {args.output_dir}")
+    print(f"PID tuning: {args.tuning} (Kp={PID_KP}, Ki={PID_KI}, Kd={PID_KD})")
+    print(f"Delay: {FIXED_DELAY_STEPS} steps | Jitter sigma: {JITTER_SIGMA_STEPS} steps | "
+          f"KF delay compensation: {KF_DELAY_COMPENSATION}")
     print(f"Sample time Ts: {TS} s | Steps: {N_STEPS} ({TOTAL_TIME} s) | Setpoint: {SETPOINT_RAD_S} rad/s")
     verify_plant_dc_gain(TS, SETPOINT_RAD_S, verbose=True)
     print(
@@ -1165,7 +1266,7 @@ def main() -> None:
         print_sweep_summary(summary, n_seeds=N_SEEDS)
         print(f"\nPlots and CSV saved in: {args.output_dir}/")
         print("  - step_responses.png (0%, 20%, 40% loss; single fixed seed_index=0)")
-        print("  - metrics_vs_loss.png (mean +/- std across 20 seeds)")
+        print("  - metrics_vs_loss.png (median + 25-75% band, settled fraction)")
         print("  - ge_packet_pattern.png (example Gilbert-Elliott burst pattern)")
         print("  - metrics.csv (per-seed metrics for all loss rates)")
         return

@@ -22,8 +22,8 @@ Per-step packet loss, given the current state:
 The long-run average loss probability is:
     p_avg = π_G * P_LOSS_G + π_B * P_LOSS_B
 where π_G and π_B are the stationary distribution of the Markov chain:
-    π_G = p_BB / (p_GB + p_BB)
-    π_B = p_GB / (p_GB + p_BB)
+    π_G = (1 - p_BB) / (1 - p_BB + p_GB)
+    π_B = p_GB / (1 - p_BB + p_GB)
 with p_GB = 1 - p_GG (Good -> Bad transition prob).
 
 To achieve a target average loss p_target, channel.py provides
@@ -191,47 +191,17 @@ class GilbertEllottChannel:
         where π_G, π_B are the stationary distribution of the Markov chain
         with transition probs p_GB (Good→Bad) and p_BB (Bad→Bad).
 
-        Rearranging for p_GB given p_target:
-            π_B = (p_target - π_G * P_loss_G) / P_loss_B
-        and π_B = p_GB / (p_GB + π_G's denominator)...
-        Let's derive cleanly:
+        Derivation:
+            Stationary distribution of the 2-state chain:
+                π_G = (1 - p_BB) / (1 - p_BB + p_GB)
+                π_B = p_GB / (1 - p_BB + p_GB)
 
-        π_G = (1 - p_BB) / (1 - p_BB + p_GB)
-        π_B = p_GB / (1 - p_BB + p_GB)
+            Since π_G = 1 - π_B:
+                p_target = P_loss_G + π_B * (P_loss_B - P_loss_G)
+                => q = π_B = (p_target - P_loss_G) / (P_loss_B - P_loss_G)
 
-        p_target = π_G * P_loss_G + π_B * P_loss_B
-
-        Substitute π_G, π_B:
-            p_target = [(1 - p_BB) * P_loss_G + p_GB * P_loss_B] / (1 - p_BB + p_GB)
-
-        Solve for p_GB:
-            p_target * (1 - p_BB + p_GB) = (1 - p_BB) * P_loss_G + p_GB * P_loss_B
-            p_target * (1 - p_BB) + p_target * p_GB = (1 - p_BB) * P_loss_G + p_GB * P_loss_B
-            p_target * p_GB - p_GB * P_loss_B = (1 - p_BB) * P_loss_G - p_target * (1 - p_BB)
-            p_GB * (p_target - P_loss_B) = (1 - p_BB) * (P_loss_G - p_target)
-            p_GB = (1 - p_BB) * (P_loss_G - p_target) / (p_target - P_loss_B)
-
-        Wait, let me re-derive more carefully.
-
-        p_target = π_G * P_loss_G + π_B * P_loss_B
-        with π_G + π_B = 1, π_G = 1 - π_B
-
-        p_target = (1 - π_B) * P_loss_G + π_B * P_loss_B
-                = P_loss_G + π_B * (P_loss_B - P_loss_G)
-
-        => π_B = (p_target - P_loss_G) / (P_loss_B - P_loss_G)
-
-        And π_B = p_GB / (1 - p_BB + p_GB)  [from stationary dist derivation]
-
-        So: p_GB / (1 - p_BB + p_GB) = (p_target - P_loss_G) / (P_loss_B - P_loss_G)
-
-        Let q = (p_target - P_loss_G) / (P_loss_B - P_loss_G)  (this is π_B)
-
-        Then: p_GB = q * (1 - p_BB + p_GB)
-        => p_GB = q * (1 - p_BB) + q * p_GB
-        => p_GB - q * p_GB = q * (1 - p_BB)
-        => p_GB * (1 - q) = q * (1 - p_BB)
-        => p_GB = q * (1 - p_BB) / (1 - q)
+            Solving π_B = p_GB / (1 - p_BB + p_GB) for p_GB:
+                p_GB = q * (1 - p_BB) / (1 - q)
 
         Provided q ∈ (0, 1). If q ≤ 0, set p_GB = 0 (no Good→Bad transitions needed;
         loss is already low enough). If q ≥ 1, set p_GB very large (effectively always
